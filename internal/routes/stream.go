@@ -9,8 +9,10 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	range_parser "github.com/quantumsheep/range-parser"
 	"go.uber.org/zap"
 
@@ -18,6 +20,42 @@ import (
 )
 
 var log *zap.Logger
+
+// writeUpstreamError maps an upstream failure to a status the caller can act
+// on. It never answers 400: the request parsing and the hash check already
+// return 400 on their own, everything reaching this function went wrong
+// upstream.
+//
+//   - FLOOD_WAIT keeps the duration Telegram asked for, including waits above
+//     the configured cap. The waiter gives up on those instead of blocking, so
+//     the client is the one that has to back off for the full duration.
+//   - Any other RPC error means the request never reached the method, so 502
+//     with a one second retry.
+//   - Everything else is a transport failure (a dead connection from the pool,
+//     a timeout), which is a server side problem: 500.
+func writeUpstreamError(w http.ResponseWriter, err error) {
+	if d, ok := tgerr.AsFloodWait(err); ok {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(d)))
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
+		return
+	}
+	if _, ok := tgerr.As(err); ok {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	http.Error(w, err.Error(), http.StatusInternalServerError)
+}
+
+// retryAfterSeconds rounds up to whole seconds, the granularity of
+// Retry-After, and never returns zero so the client always waits.
+func retryAfterSeconds(d time.Duration) int {
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
 
 func (e *allRoutes) LoadHome(r *Route) {
 	log = e.log.Named("Stream")
@@ -48,7 +86,7 @@ func getStreamRoute(ctx *gin.Context) {
 		return utils.FileFromMessage(ctx, worker.Client, messageID)
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeUpstreamError(w, err)
 		return
 	}
 
@@ -71,7 +109,7 @@ func getStreamRoute(ctx *gin.Context) {
 			Limit:    1024 * 1024,
 		})
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			writeUpstreamError(w, err)
 			return
 		}
 		result, ok := res.(*tg.UploadFile)
